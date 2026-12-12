@@ -377,7 +377,14 @@ socket.on('events', (events) => {
   for (const e of events) {
     if (e.type === 'win') {
       const name = app.state?.table.seats[e.seat]?.name || 'Player';
-      addChat({ system: true, text: `${name} won ${fmt(e.amount)}${e.hand ? ` with ${e.hand}` : ''}.` });
+      const potName = e.potCount > 1 ? (e.pot === 0 ? ' the main pot' : ` side pot ${e.pot}`) : '';
+      addChat({ system: true, text: `${name} won${potName} ${fmt(e.amount)}${e.hand ? ` with ${e.hand}` : ''}.` });
+    } else if (e.type === 'showdown') {
+      for (const h of e.hands) {
+        const name = app.state?.table.seats[h.seat]?.name || 'Player';
+        const cards = h.cards.map((c) => (c[0] === 'T' ? '10' : c[0]) + SUIT_SYM[c[1]]).join(' ');
+        addChat({ system: true, text: `${name} shows ${cards}: ${h.hand}.` });
+      }
     }
   }
 });
@@ -422,7 +429,9 @@ function updateHUD() {
     $('rebuy-btn').classList.toggle('hidden', !(room.settings.allowRebuy && me.stack < room.settings.startingStack && !liveHand));
     $('rebuy-btn').textContent = me.stack === 0 ? `Rebuy ${fmt(room.settings.startingStack)}` : 'Top up';
     let hint = '';
-    if (you.hole.length === 2) {
+    if (me.folded && t.street !== 'idle') {
+      hint = 'Folded';
+    } else if (you.hole.length === 2) {
       try { hint = evaluate([...you.hole, ...t.board]).name; } catch { hint = ''; }
     }
     $('my-hand').textContent = hint;

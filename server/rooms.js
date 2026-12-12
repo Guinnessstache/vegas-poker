@@ -540,6 +540,15 @@ export class Room {
     if (t.street === 'preflop' && t.seats.every((q) => !q || !q.acted)) ms += 2500; // deal animation
     if (!m || !m.connected) ms = 6000;
     if (p?.sittingOut) ms = 1500;
+    // Playing alone against bots: no shot clock. Nobody is waiting on you, and a casual player
+    // should never be auto-folded while still thinking.
+    const soloVsBots = m && !m.bot && m.connected && !p?.sittingOut && !this.otherHumansSeated(m);
+    if (soloVsBots) {
+      this.deadline = 0;
+      this.turnTotal = 0;
+      this.sendStateAll();
+      return;
+    }
     this.deadline = Date.now() + ms;
     this.turnTotal = ms;
     const hand = t.handNumber;
@@ -548,6 +557,7 @@ export class Room {
       const legal = t.legalActions(seat);
       if (!legal) return;
       t.act(seat, legal.canCheck ? 'check' : 'fold');
+      if (!legal.canCheck && m && !m.bot) this.systemChat(`${m.name} ran out of time and folded.`);
       if (m && m.connected && !p.sittingOut && !legal.canCheck) {
         // Timed out facing a bet: sit them out so the table isn't held up.
         p.sittingOut = true;
@@ -556,6 +566,11 @@ export class Room {
       this.afterChange();
     }, ms);
     this.sendStateAll();
+  }
+
+  otherHumansSeated(me) {
+    for (const x of this.members.values()) if (x !== me && !x.bot && x.connected && x.seat >= 0) return true;
+    return false;
   }
 
   memberBySeat(seat) {
