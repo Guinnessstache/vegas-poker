@@ -31,6 +31,10 @@ export function createGameServer({ relay } = {}) {
 
   // The hand evaluator is shared with the browser (for the "your hand" hint).
   app.get('/shared/handEval.js', (_req, res) => res.type('application/javascript').sendFile(path.join(__dirname, 'handEval.js')));
+  // The card-shuffle protocol runs in every player's own game (mental poker; see mental.js).
+  for (const f of ['mental.js', 'mentalPlayer.js', 'vendor/ristretto.js']) {
+    app.get(`/shared/${f}`, (_req, res) => res.type('application/javascript').sendFile(path.join(__dirname, f)));
+  }
 
   app.get('/healthz', (_req, res) => res.json({ ok: true, rooms: rooms.size }));
 
@@ -77,11 +81,11 @@ export function createGameServer({ relay } = {}) {
       try { reply(cb, fn(...args)); } catch (e) { console.error(e); reply(cb, 'Server error'); }
     };
 
-    const enter = (r, { name, key, steamId }, cb) => {
+    const enter = (r, { name, key, steamId, mp }, cb) => {
       if (typeof key !== 'string' || key.length < 16 || key.length > 64) return reply(cb, 'Bad client key');
       if (room && room !== r && member) room.leave(member);
       room = r;
-      member = r.join(socket, key, name, typeof steamId === 'string' ? steamId : null);
+      member = r.join(socket, key, name, typeof steamId === 'string' ? steamId : null, { mp });
       reply(cb, null, { code: r.code, pid: member.pid });
     };
 

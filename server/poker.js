@@ -28,7 +28,13 @@ export class Table {
     this.handOver = false;       // hand finished, room should schedule next hand
     this.lastResults = null;
     this.events = [];
+    // Shuffled by the players (mental poker): the deck holds positions, not cards, and the table
+    // only learns a card once every player opens it (`known`). Hole cards stay positions until shown.
+    this.known = null;
   }
+
+  // A deck entry as a card, or undefined while it's still locked.
+  cardAt(x) { return typeof x === 'number' ? this.known?.get(x) : x; }
 
   // ---------- seating ----------
   sit(seat, player) {
@@ -91,7 +97,8 @@ export class Table {
   canStart() { return this.eligibleForHand().length >= 2; }
 
   // ---------- hand lifecycle ----------
-  startHand() {
+  // opts.mental: the players shuffled; deal deck positions 0, 1, 2… instead of cards.
+  startHand(opts = {}) {
     // Clear seats that left during the last hand.
     this.seats.forEach((p, i) => { if (p && p.leaving) this.seats[i] = null; });
     const eligible = this.eligibleForHand();
@@ -99,7 +106,13 @@ export class Table {
 
     this.handNumber++;
     this.board = [];
-    this.deck = shuffle(freshDeck(), this.rng);
+    if (opts.mental) {
+      this.deck = Array.from({ length: 52 }, (_, i) => 51 - i); // pop() deals position 0 first
+      this.known = new Map();
+    } else {
+      this.deck = shuffle(freshDeck(), this.rng);
+      this.known = null;
+    }
     this.pendingAdvance = false;
     this.handOver = false;
     this.lastResults = null;
@@ -130,6 +143,7 @@ export class Table {
     let s = this.nextSeat(this.button, inHand);
     for (let n = 0; n < eligible.length; n++) { order.push(s); s = this.nextSeat(s, inHand); }
     for (let round = 0; round < 2; round++) for (const seat of order) this.seats[seat].hole.push(this.deck.pop());
+    this.dealOrder = order;
     this.emit({ type: 'deal', order });
 
     this.toAct = this.nextSeat(bbSeat, (p) => p.inHand && !p.folded && !p.allIn);
@@ -304,7 +318,11 @@ export class Table {
     this.deck.pop(); // burn
     const n = next === 'flop' ? 3 : 1;
     const cards = [];
-    for (let i = 0; i < n; i++) cards.push(this.deck.pop());
+    for (let i = 0; i < n; i++) {
+      const c = this.cardAt(this.deck.pop());
+      if (!c) throw new Error('Board card not opened yet');
+      cards.push(c);
+    }
     this.board.push(...cards);
     this.street = next;
     this.emit({ type: 'board', street: next, cards, board: this.board.slice() });
@@ -410,6 +428,23 @@ export class Table {
     this.finishHand();
   }
 
+  // Call the hand off (a player's game couldn't help open the cards): everyone gets back
+  // what they put in this hand.
+  voidHand(reason = '') {
+    if (this.handOver || this.street === 'idle') return;
+    for (const p of this.seats) {
+      if (!p || !p.inHand) continue;
+      p.stack += p.totalBet;
+      p.bet = 0;
+      p.totalBet = 0;
+      p.allIn = false;
+    }
+    this.toAct = -1;
+    this.lastResults = { winners: [], void: true };
+    this.emit({ type: 'void', reason });
+    this.finishHand();
+  }
+
   finishHand() {
     this.handOver = true;
     this.pendingAdvance = false;
@@ -445,7 +480,7 @@ export class Table {
         allIn: p.allIn,
         sittingOut: p.sittingOut,
         lastAction: p.lastAction,
-        cards: p.shown ? p.hole.slice() : null,
+        cards: p.shown && p.hole.every((c) => typeof c === 'string') ? p.hole.slice() : null,
         hasCards: p.inHand && !p.folded && p.hole.length === 2,
       }),
       board: this.board.slice(),

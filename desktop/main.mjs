@@ -161,11 +161,12 @@ async function createWindow() {
     if (!url.startsWith(localUrl)) { e.preventDefault(); shell.openExternal(url); }
   });
 
-  // F11 fullscreen, Ctrl+Shift+I devtools (handy while developing).
+  // F11 fullscreen. Ctrl+Shift+I devtools only in development (or with PNL_DEVTOOLS=1).
+  const devTools = !app.isPackaged || process.env.PNL_DEVTOOLS === '1';
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown') return;
     if (input.key === 'F11') { win.setFullScreen(!win.isFullScreen()); e.preventDefault(); }
-    if (input.key === 'I' && input.control && input.shift) win.webContents.toggleDevTools();
+    if (devTools && input.key === 'I' && input.control && input.shift) win.webContents.toggleDevTools();
   });
 
   win.webContents.on('did-finish-load', () => {

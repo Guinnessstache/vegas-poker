@@ -57,6 +57,11 @@
       "node_modules/koffi/**",
       "node_modules/@koromix/**"
     ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false
+    },
     "win": {
       "target": [
         "dir"

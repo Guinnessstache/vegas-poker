@@ -5,6 +5,7 @@ import { GameView } from './game.js';
 import { MediaManager } from './media.js';
 import { Sound } from './sound.js';
 import { evaluate } from '/shared/handEval.js';
+import { MentalPlayer, MP_VERSION } from '/shared/mentalPlayer.js';
 import { ACHIEVEMENTS, ACHIEVEMENT_BY_ID } from './achievements.js';
 import { PadInput, GLYPHS } from './gamepad.js';
 import { PadNav, OnScreenKeyboard } from './padnav.js';
@@ -85,6 +86,21 @@ world.onResize = () => view.applyCamera(); // re-aim when rotating the phone
 
 const socketOpts = { transports: ['websocket', 'polling'] };
 const socket = SERVER ? io(SERVER, socketOpts) : io(socketOpts);
+
+// Card shuffle (mental poker): this game holds its own locks on the deck, so the host's PC
+// never knows your cards. See /shared/mental.js.
+const cardWarn = (text) => {
+  if (app.cardWarned === app.state?.table.handNumber) return;
+  app.cardWarned = app.state?.table.handNumber;
+  addChat({ system: true, text: `\u26A0\uFE0F ${text}` });
+  toast(text, 8000);
+};
+const mental = new MentalPlayer({ getState: () => app.state, onWarn: cardWarn });
+socket.on('mp', (msg, ack) => {
+  let res;
+  try { res = mental.handle(msg); } catch (e) { res = { error: String(e?.message || e) }; }
+  if (typeof ack === 'function') ack(res);
+});
 const media = new MediaManager(socket, {
   iceUrl: `${SERVER}/api/ice`,
   videoDevice: local.get('hr_dev_video') || '',
@@ -168,7 +184,7 @@ $('create-btn').addEventListener('click', async () => {
   if (!name) return;
   unlockAudio();
   const res = await whileBusy($('create-btn'), 'Creating table…', () => emit('create', {
-    name, key: clientKey, steamId: app.steam?.steamId,
+    name, key: clientKey, mp: MP_VERSION, steamId: app.steam?.steamId,
     settings: {
       listed: HOSTING_HERE && $('set-listed').checked,
       startingStack: Number($('set-stack').value),
@@ -211,7 +227,7 @@ $('solo-btn').addEventListener('click', async () => {
   if (!name) return;
   unlockAudio();
   const res = await whileBusy($('solo-btn'), 'Dealing you in…', () => emit('create', {
-    name, key: clientKey,
+    name, key: clientKey, mp: MP_VERSION,
     settings: {
       startingStack: Number($('set-stack').value),
       bigBlind: Number($('set-blinds').value),
@@ -243,7 +259,7 @@ async function joinTable(code) {
   // Desktop: a code that isn't one of this PC's own tables is looked up on Steam.
   if (HOSTING_HERE) {
     const res = await whileBusy(btn, 'Finding table…', async () => {
-      const mine = await emitQuiet('join', { code, name, key: clientKey, steamId: app.steam?.steamId });
+      const mine = await emitQuiet('join', { code, name, key: clientKey, mp: MP_VERSION, steamId: app.steam?.steamId });
       if (mine.ok || !app.steam?.ok) return mine;
       btn.textContent = 'Finding table on Steam…';
       const target = await desktop.findTable(code);
@@ -258,7 +274,7 @@ async function joinTable(code) {
     }
     return;
   }
-  const res = await whileBusy(btn, 'Joining…', () => emit('join', { code, name, key: clientKey, steamId: app.steam?.steamId }));
+  const res = await whileBusy(btn, 'Joining…', () => emit('join', { code, name, key: clientKey, mp: MP_VERSION, steamId: app.steam?.steamId }));
   if (res.ok) enterGame(res);
   else {
     $('lobby-error').textContent = res.error || 'Could not join';
@@ -287,7 +303,7 @@ document.addEventListener('pointerdown', () => media.unlockPlayback(), { passive
 
 // ---------------- socket ----------------
 socket.on('connect', () => {
-  if (app.code) socket.emit('join', { code: app.code, key: clientKey, name: local.get('hr_name'), steamId: app.steam?.steamId }, (res) => {
+  if (app.code) socket.emit('join', { code: app.code, key: clientKey, mp: MP_VERSION, name: local.get('hr_name'), steamId: app.steam?.steamId }, (res) => {
     if (!res?.ok) { session.set('hr_notice', res?.error || 'That table has closed.'); leaveToLobby(); }
   });
 });
@@ -346,6 +362,11 @@ socket.on('room', (room) => {
 });
 
 socket.on('state', (s) => {
+  // Player-shuffled hand: the host doesn't know our cards, our own game opened them.
+  if (!s.you.hole.length && s.you.seat >= 0 && s.table.seats[s.you.seat]?.inHand) {
+    const mine = mental.holeFor(s.table.handNumber);
+    if (mine) s.you.hole = mine.slice();
+  }
   // Convert server deadline to local clock.
   s.deadline = s.deadline ? s.deadline - s.serverNow + Date.now() : 0;
   const t = s.table;
@@ -373,8 +394,13 @@ socket.on('state', (s) => {
 });
 
 socket.on('events', (events) => {
+  for (const e of events) {
+    const warn = mental.check(app.state?.table.handNumber, e);
+    if (warn) cardWarn(warn);
+  }
   view.handleEvents(events);
   for (const e of events) {
+    if (e.type === 'void') showBanner('Hand cancelled', 'Everyone got their bets back', false);
     if (e.type === 'win') {
       const name = app.state?.table.seats[e.seat]?.name || 'Player';
       const potName = e.potCount > 1 ? (e.pot === 0 ? ' the main pot' : ` side pot ${e.pot}`) : '';
@@ -1192,7 +1218,7 @@ async function quickMatch() {
       if (target?.server) return { joined: target };
     }
     return emit('create', {
-      name, key: clientKey, steamId: app.steam?.steamId,
+      name, key: clientKey, mp: MP_VERSION, steamId: app.steam?.steamId,
       settings: {
         listed: HOSTING_HERE,
         startingStack: Number($('set-stack').value),

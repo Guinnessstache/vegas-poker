@@ -573,6 +573,13 @@ export class GameView {
         await wait(0.6);
         break;
       }
+      case 'void': // hand called off: bets go back to their owners
+        this.vm.pot = 0;
+        this.vm.bets.fill(0);
+        this.syncPiles();
+        this.reconcile();
+        await wait(0.4);
+        break;
       case 'handEnd':
         await wait(0.2);
         break;

@@ -1,7 +1,8 @@
 // Room / lobby layer: join codes, seating, pacing, timers, chat, WebRTC signaling.
 
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt, webcrypto } from 'node:crypto';
 import { Table, MAX_SEATS } from './poker.js';
+import { useCrypto, initialDeck, parseDeck, openCard, layout } from './mental.js';
 import { handAwards } from './awards.js';
 import { BOT_LEVELS, LEVEL_LABEL, makeBotProfile, pickBotName, decide, thinkTime, botLine } from './bots.js';
 
@@ -15,6 +16,11 @@ export const LOBBY_LAST_CALL_MS = 20_000;
 const EMPTY_ROOM_TTL_MS = 10 * 60 * 1000;
 
 export const rooms = new Map();
+
+useCrypto(webcrypto);
+// How long a player's game gets to answer a card-protocol request before the hand is called off.
+export const MP_TIMEOUT_MS = 10_000;
+const NEXT_STREET = { preflop: 'flop', flop: 'turn', turn: 'river', river: 'showdown' };
 
 function makeCode() {
   for (let tries = 0; tries < 1000; tries++) {
@@ -136,9 +142,10 @@ export class Room {
 
   isBanned(key, steamId) { return this.banned.has(key) || (!!steamId && this.banned.has(`steam:${steamId}`)); }
 
-  join(socket, key, name, steamId) {
+  join(socket, key, name, steamId, caps = {}) {
     let m = this.members.get(key);
     if (m) {
+      m.mp = Number(caps.mp) >= 1;
       // Reconnect.
       if (m.socketId && m.socketId !== socket.id) this.io.sockets.sockets.get(m.socketId)?.disconnect(true);
       m.socketId = socket.id;
@@ -158,6 +165,7 @@ export class Room {
         media: { cam: false, mic: false },
         color: this.members.size % 8,
         steamId: steamId ? String(steamId).slice(0, 24) : null,
+        mp: Number(caps.mp) >= 1, // this player's game can take part in the card shuffle
       };
       this.members.set(key, m);
       if (!this.hostKey) this.hostKey = key;
@@ -454,27 +462,257 @@ export class Room {
   }
 
   maybeStartHand() {
-    if (!this.running || this.timers.next) return;
+    if (!this.running || this.timers.next || this.shuffling) return;
     const t = this.table;
     if (t.street !== 'idle') return;
     if (!t.canStart()) return;
+    // Two or more players at the table: their games shuffle the deck while the table pauses
+    // between hands, so the host never knows the cards.
+    const parts = this.mentalParticipants();
+    const prep = parts.length >= 2 ? this.shuffleDeck(parts) : null;
+    if (prep) this.shuffling = true;
     this.timers.next = setTimeout(() => {
       this.timers.next = null;
-      if (!this.running || t.street !== 'idle') return;
-      // Apply any pending blind change.
-      t.sb = this.settings.smallBlind;
-      t.bb = this.settings.bigBlind;
-      // Sync names.
-      for (const m of this.members.values()) if (m.seat >= 0 && t.seats[m.seat]) t.seats[m.seat].name = m.name;
-      if (t.startHand()) {
-        this.peakSeated = Math.max(this.peakSeated || 0, t.seats.filter((p) => p && p.inHand).length);
-        this.afterChange();
-      }
+      if (!prep) { this.beginHand(null); return; }
+      prep.then((deal) => { this.shuffling = false; this.beginHand(deal); });
     }, 1200);
+  }
+
+  beginHand(deal) {
+    const t = this.table;
+    if (!this.running || t.street !== 'idle' || !t.canStart()) { this.maybeStartHand(); return; }
+    if (deal?.error) {
+      // A player's game didn't take part: sit them out so the table can carry on.
+      const m = deal.member;
+      const p = m && m.seat >= 0 ? t.seats[m.seat] : null;
+      if (p) {
+        p.sittingOut = true;
+        this.systemChat(`${m.name} couldn’t join the shuffle and was sat out.`);
+        this.toSocket(m, 'toast', 'Your game couldn’t join the shuffle, so you were sat out. Click "I\'m back" to play again.');
+      } else console.warn('[mp] shuffle failed:', deal.error.message);
+      this.afterChange();
+      this.maybeStartHand();
+      return;
+    }
+    // Who's playing changed while shuffling: shuffle again for the new line-up.
+    const parts = this.mentalParticipants();
+    const same = deal ? deal.parts.length === parts.length && deal.parts.every((m, i) => m === parts[i]) : parts.length < 2;
+    if (!same) { this.maybeStartHand(); return; }
+    // Apply any pending blind change.
+    t.sb = this.settings.smallBlind;
+    t.bb = this.settings.bigBlind;
+    // Sync names.
+    for (const m of this.members.values()) if (m.seat >= 0 && t.seats[m.seat]) t.seats[m.seat].name = m.name;
+    this.mp = null;
+    if (!t.startHand({ mental: !!deal })) return;
+    this.peakSeated = Math.max(this.peakSeated || 0, t.seats.filter((p) => p && p.inHand).length);
+    if (deal) this.dealMental(deal);
+    else this.afterChange();
+  }
+
+  // ---------- mental poker (see mental.js) ----------
+  // Seated players whose own games will lock the deck this hand, in seat order.
+  mentalParticipants() {
+    const out = [];
+    for (const seat of this.table.eligibleForHand()) {
+      const m = this.memberBySeat(seat);
+      if (m && !m.bot && m.connected && m.mp) out.push(m);
+    }
+    return out;
+  }
+
+  // Send one card-protocol request to a player's game and wait for its answer.
+  ask(m, payload, timeoutMs = MP_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const fail = (why) => { const e = new Error(why); e.member = m; reject(e); };
+      const attempt = () => {
+        const sock = m.socketId && this.io.sockets?.sockets?.get(m.socketId);
+        if (!sock) {
+          if (Date.now() >= deadline) return fail(`${m.name} is not connected`);
+          setTimeout(attempt, 250);
+          return;
+        }
+        sock.timeout(Math.max(500, deadline - Date.now())).emit('mp', payload, (err, res) => {
+          if (err) return fail(`${m.name}’s game didn’t answer`);
+          if (!res || res.error) return fail(res?.error || 'No answer');
+          resolve(res);
+        });
+      };
+      attempt();
+    });
+  }
+
+  // Every player locks and shuffles the deck in turn, then relocks each position separately.
+  async shuffleDeck(parts) {
+    const id = randomBytes(8).toString('hex');
+    try {
+      let deck = initialDeck();
+      for (const op of ['p1', 'p2']) {
+        for (const m of parts) {
+          const r = await this.ask(m, { op, id, deck });
+          try { parseDeck(r.deck); } catch (e) { e.member = m; throw e; }
+          deck = r.deck;
+        }
+      }
+      return { id, parts, d2: deck };
+    } catch (error) {
+      return { error, member: error.member || null };
+    }
+  }
+
+  // The hand was dealt as deck positions: everyone hands over their locks for each other's
+  // hole cards, each player opens their own two cards, and the host opens the bots' cards.
+  dealMental(deal) {
+    const t = this.table;
+    const order = t.dealOrder.slice();
+    const lay = layout(order.length);
+    const seatOf = new Map(deal.parts.map((m) => [m, m.seat]));
+    const mp = {
+      id: deal.id, hand: t.handNumber, parts: deal.parts, seatOf, order, lay, d2: deal.d2,
+      keys: new Map(), // position -> Map(member key -> that player's lock, hex)
+      dealing: true, released: new Set(),
+    };
+    this.mp = mp;
+    const addKey = (m, pos, hex) => {
+      if (!mp.keys.has(pos)) mp.keys.set(pos, new Map());
+      mp.keys.get(pos).set(m.key, hex);
+    };
+    const keysFor = (pos, except) => mp.parts.filter((m) => m !== except).map((m) => mp.keys.get(pos)?.get(m.key));
+    mp.keysFor = keysFor;
+    mp.addKey = addKey;
+    const holeOf = (seat) => lay.hole(order.indexOf(seat));
+
+    mp.dealt = (async () => {
+      const answers = await Promise.all(mp.parts.map((m) => this.ask(m, { op: 'deal', id: mp.id, hand: mp.hand, d2: mp.d2, order, seat: seatOf.get(m) })));
+      answers.forEach((r, i) => {
+        const m = mp.parts[i];
+        const own = holeOf(seatOf.get(m));
+        for (let pos = 0; pos < lay.holeCount; pos++) {
+          if (own.includes(pos)) continue;
+          const hex = r.keys?.[pos];
+          if (typeof hex !== 'string') throw Object.assign(new Error(`${m.name}’s game held back a card`), { member: m });
+          addKey(m, pos, hex);
+        }
+      });
+      // Each player gets everyone else's locks for their own two cards.
+      await Promise.all(mp.parts.map((m) => {
+        const keys = {};
+        for (const pos of holeOf(seatOf.get(m))) keys[pos] = keysFor(pos, m);
+        return this.ask(m, { op: 'hole', id: mp.id, keys });
+      }));
+      // Bots (and anyone whose game isn't shuffling) are dealt by the host, which can open
+      // their cards with everyone's locks.
+      for (const seat of order) {
+        const p = t.seats[seat];
+        if (!p || mp.parts.some((m) => seatOf.get(m) === seat)) continue;
+        const cards = holeOf(seat).map((pos) => openCard(mp.d2[pos], keysFor(pos)));
+        if (cards.some((c) => !c)) throw new Error('A card failed the shuffle check');
+        holeOf(seat).forEach((pos, i) => t.known.set(pos, cards[i]));
+        p.hole = cards;
+      }
+    })();
+    mp.dealt.then(() => {
+      if (this.mp !== mp) return;
+      mp.dealing = false;
+      this.afterChange();
+    }, (e) => {
+      if (this.mp !== mp) return;
+      mp.dealing = false;
+      this.voidMental(mp, e);
+    });
+  }
+
+  // Before the next street: get the locks for its board cards (and, for a showdown or an all-in
+  // run-out, the live players' own locks), open the cards, and let every game check them.
+  async openForStreet(mp) {
+    const t = this.table;
+    await mp.dealt;
+    if (this.mp !== mp || t.handOver) return false;
+    const next = NEXT_STREET[t.street];
+    const board = next && next !== 'showdown' ? mp.lay[next] : [];
+    const canAct = t.seats.filter((q) => q && q.inHand && !q.folded && !q.allIn).length;
+    const showHands = next === 'showdown' || canAct <= 1;
+    const liveSeats = t.activePlayers();
+    const showSeats = showHands ? liveSeats.filter((s) => t.seats[s].hole.some((c) => typeof c === 'number')) : [];
+    const holeOf = (seat) => mp.lay.hole(mp.order.indexOf(seat));
+
+    await Promise.all(mp.parts.map(async (m) => {
+      const want = board.filter((pos) => !mp.keys.get(pos)?.has(m.key));
+      if (showSeats.includes(mp.seatOf.get(m))) want.push(...holeOf(mp.seatOf.get(m)));
+      if (!want.length) return;
+      const r = await this.ask(m, { op: 'release', id: mp.id, positions: want });
+      for (const pos of want) {
+        const hex = r.keys?.[pos];
+        if (typeof hex !== 'string') throw Object.assign(new Error(`${m.name}’s game wouldn’t open a card`), { member: m });
+        mp.addKey(m, pos, hex);
+      }
+    }));
+    if (this.mp !== mp || t.handOver) return false;
+
+    const opened = [...board];
+    for (const pos of board) {
+      const card = openCard(mp.d2[pos], mp.keysFor(pos));
+      if (!card) throw new Error('A board card failed the shuffle check');
+      t.known.set(pos, card);
+    }
+    for (const seat of showSeats) {
+      const cards = holeOf(seat).map((pos) => openCard(mp.d2[pos], mp.keysFor(pos)));
+      if (cards.some((c) => !c)) throw new Error('A player’s cards failed the shuffle check');
+      t.seats[seat].hole = cards;
+      opened.push(...holeOf(seat));
+    }
+    // Bots' cards shown at showdown are checked by the players too.
+    if (showHands) for (const seat of liveSeats) if (!showSeats.includes(seat)) opened.push(...holeOf(seat));
+    // Share every lock for the cards about to be shown, so each game can check them itself.
+    if (opened.length) {
+      for (const m of mp.parts) {
+        const keys = {};
+        for (const pos of opened) keys[pos] = mp.keysFor(pos, m);
+        this.ask(m, { op: 'open', id: mp.id, keys }, 3000).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  // Players who fold hand over their board locks right away, so the board can still be dealt
+  // if they leave. (Safe: anyone still in the hand holds their own locks.)
+  releaseFolded() {
+    const mp = this.mp;
+    const t = this.table;
+    if (!mp || mp.dealing || t.handOver) return;
+    const board = [...mp.lay.flop, ...mp.lay.turn, ...mp.lay.river];
+    for (const m of mp.parts) {
+      const p = t.seats[mp.seatOf.get(m)];
+      if (mp.released.has(m.key) || !(p?.folded || !p?.inHand)) continue;
+      mp.released.add(m.key);
+      this.ask(m, { op: 'release', id: mp.id, positions: board }, 5000).then((r) => {
+        if (this.mp !== mp) return;
+        for (const pos of board) if (typeof r.keys?.[pos] === 'string') mp.addKey(m, pos, r.keys[pos]);
+      }, () => {});
+    }
+  }
+
+  voidMental(mp, err) {
+    if (this.mp !== mp) return;
+    const t = this.table;
+    if (t.handOver) { this.mp = null; return; } // the hand already ended (everyone else folded)
+    console.warn('[mp] hand called off:', err?.message || err);
+    clearTimeout(this.timers.advance);
+    this.timers.advance = null;
+    clearTimeout(this.timers.bot);
+    this.timers.bot = null;
+    const who = err?.member;
+    const reason = who && !who.connected ? `${who.name} disconnected` : (err?.message || 'a card couldn’t be opened');
+    t.voidHand(reason);
+    this.mp = null;
+    this.systemChat(`Hand cancelled (${reason}). Everyone got their bets back.`);
+    this.afterChange();
   }
 
   act(m, action, amount) {
     if (m.seat < 0) return 'You are not seated';
+    if (this.mp?.dealing) return 'Still dealing…';
     const r = this.table.act(m.seat, action, amount);
     if (!r.ok) return r.error;
     this.afterChange();
@@ -494,10 +732,17 @@ export class Room {
     if (t.pendingAdvance && !this.timers.advance) {
       const allInRunout = t.seats.filter((p) => p && p.inHand && !p.folded && !p.allIn).length <= 1;
       const delay = allInRunout ? 2200 : 1100;
+      // Player-shuffled hand: open the next cards while the table pauses (asked after this
+      // state goes out, so every game sees that betting is over before it's asked).
+      const mp = this.mp && this.mp.hand === t.handNumber ? this.mp : null;
+      const opening = mp ? Promise.resolve().then(() => this.openForStreet(mp)).catch((e) => { this.voidMental(mp, e); return false; }) : null;
+      const go = () => { this.timers.advance = null; t.advance(); this.afterChange(); };
       this.timers.advance = setTimeout(() => {
-        this.timers.advance = null;
-        t.advance();
-        this.afterChange();
+        if (!opening) { go(); return; }
+        opening.then((ok) => {
+          if (ok && this.mp === mp && t.pendingAdvance && !t.handOver) go();
+          else if (this.timers.advance) this.timers.advance = null;
+        });
       }, delay);
     } else if (t.handOver && !this.timers.next) {
       const uncontested = t.lastResults?.uncontested;
@@ -514,11 +759,12 @@ export class Room {
         this.botsAfterHand(results);
         this.afterChange();
         this.maybeStartHand();
-      }, uncontested ? 2800 : 6500);
+      }, uncontested || t.lastResults?.void ? 2800 : 6500);
     } else if (t.toAct >= 0) {
       this.startTurnTimer();
     }
     this.sendStateAll();
+    if (this.mp) Promise.resolve().then(() => this.releaseFolded());
   }
 
   startTurnTimer() {
@@ -527,7 +773,7 @@ export class Room {
     clearTimeout(this.timers.bot);
     this.timers.bot = null;
     const seat = t.toAct;
-    if (seat < 0) return;
+    if (seat < 0 || this.mp?.dealing) return;
     const m = this.memberBySeat(seat);
     if (m?.bot) {
       const hand = t.handNumber;
@@ -683,7 +929,8 @@ export class Room {
         pid: m.pid,
         seat: m.seat,
         isHost: this.isHost(m),
-        hole: p && p.inHand ? p.hole.slice() : [],
+        // Player-shuffled hands: the host doesn't know your cards; your own game opened them.
+        hole: p && p.inHand && p.hole.every((c) => typeof c === 'string') ? p.hole.slice() : [],
         legal: p ? t.legalActions(m.seat) : null,
         sittingOut: p ? p.sittingOut : false,
         bank: m.bank,

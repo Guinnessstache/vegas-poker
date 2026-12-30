@@ -54,6 +54,25 @@ Alice creates a table; Bob joins with the code or gets invited from Alice's frie
 
 Keys: **F11** fullscreen, **Ctrl+Shift+I** dev tools.
 
+## Fair dealing (the host can't see your cards)
+
+The host's PC runs the table, but when two or more people are playing, the players' own games
+shuffle and deal the deck ("mental poker", `server/mental.js` + `server/mentalPlayer.js`):
+
+- Every player's game locks all 52 cards with its own secret and shuffles them, then puts a
+  separate lock on each card position. A card only opens when every player removes their lock.
+- Your game hands out its locks for other players' cards and, once each street's betting is
+  done, for the board. It never gives out the lock on your own two cards until showdown, and it
+  checks the table itself before answering, so a modified host can't get them.
+- Every game opens the board and the showdown cards itself and warns in chat if what the host
+  shows doesn't match.
+- Bots are dealt by the host, so the host's PC can see the bots' cards (not players').
+- If a player's game stops answering mid-hand, the hand is cancelled and all bets go back.
+- Playing alone against bots skips all of this (nobody to protect).
+
+Release builds also turn off Electron's run-as-Node and `--inspect` switches, and DevTools
+(set `PNL_DEVTOOLS=1` to open them in a release build).
+
 ## Controller / Steam Deck
 
 The game reads controllers directly (Xbox, PlayStation, Switch Pro, Steam Deck), so in
