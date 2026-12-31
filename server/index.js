@@ -64,6 +64,13 @@ export function createGameServer({ relay } = {}) {
     let member = null;
 
     const reply = (cb, err, extra = {}) => typeof cb === 'function' && cb(err ? { ok: false, error: err } : { ok: true, ...extra });
+    // An exception that escapes a socket handler ends the process, so handlers that run
+    // before a player is seated go through this (the rest go through guard).
+    const safe = (fn) => (...args) => {
+      const cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      const data = args[0] && typeof args[0] === 'object' ? args[0] : {};
+      try { fn(data, cb); } catch (e) { console.error(e); reply(cb, 'Server error'); }
+    };
     const guard = (fn) => (...args) => {
       const cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
       if (!room || !member) return reply(cb, 'Not in a room');
@@ -78,18 +85,19 @@ export function createGameServer({ relay } = {}) {
       reply(cb, null, { code: r.code, pid: member.pid });
     };
 
-    socket.on('create', (data = {}, cb) => {
+    socket.on('create', safe((data, cb) => {
+      if (typeof data.key !== 'string' || data.key.length < 16 || data.key.length > 64) return reply(cb, 'Bad client key');
       const r = new Room(io, data.settings);
       enter(r, data, cb);
-    });
+    }));
 
-    socket.on('join', (data = {}, cb) => {
+    socket.on('join', safe((data, cb) => {
       const r = rooms.get(String(data.code || '').toUpperCase().trim());
       if (!r) return reply(cb, 'No table with that code. Check the code and try again.');
       if (r.members.size >= 16 && !r.members.has(data.key)) return reply(cb, 'That table is full.');
       if (r.isBanned(data.key, data.steamId)) return reply(cb, 'The host removed you from this table.');
       enter(r, data, cb);
-    });
+    }));
 
     socket.on('sit', guard((d) => room.sit(member, Number(d?.seat))));
     socket.on('stand', guard(() => room.stand(member)));
@@ -100,12 +108,12 @@ export function createGameServer({ relay } = {}) {
     socket.on('rebuy', guard(() => room.rebuy(member)));
     socket.on('sitout', guard((d) => room.setSittingOut(member, d?.value)));
     socket.on('settings', guard((d) => room.updateSettings(member, d || {})));
-    socket.on('kick', (d = {}, cb) => {
+    socket.on('kick', safe((d, cb) => {
       if (!room || !member) return reply(cb, 'Not in a room');
       const target = room.memberByPid(String(d.pid || ''));
       const steamId = target?.steamId || null;
       try { reply(cb, room.kick(member, String(d.pid || '')), { steamId }); } catch (e) { console.error(e); reply(cb, 'Server error'); }
-    });
+    }));
     socket.on('listed', guard((d) => room.setListed(member, !!d?.on)));
     socket.on('addBot', guard((d) => room.hostAddBot(member, String(d?.level || 'medium'))));
     socket.on('removeBot', guard((d) => room.hostRemoveBot(member, String(d?.pid || ''))));
